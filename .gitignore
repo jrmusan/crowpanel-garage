@@ -1,0 +1,12 @@
+# ESPHome / Python
+.esphome/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Machine-local credentials — never commit
+secrets.yaml
+
+.DS_Store
+*.log

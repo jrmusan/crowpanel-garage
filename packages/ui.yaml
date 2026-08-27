@@ -1,0 +1,870 @@
+# LVGL UI, encoder/touch interaction, and garage control scripts.
+# Paths are relative to this package file.
+#
+# Pages:
+#   page_standby  — house lock (SECURE / OPEN). Rotary ignored.
+#   page_control  — one door: CW open, CCW close. Name at top.
+#   page_offline  — Wi-Fi lost.
+
+globals:
+  - id: selected_door
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ui_on_control
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ha_is_connected
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ui_status
+    type: std::string
+    restore_value: false
+    initial_value: '"SYNCING"'
+  - id: ui_name
+    type: std::string
+    restore_value: false
+    initial_value: '"MAIN"'
+  - id: ui_hint
+    type: std::string
+    restore_value: false
+    initial_value: '"Turn to open / close"'
+  - id: ui_percent
+    type: std::string
+    restore_value: false
+    initial_value: '"0%"'
+  - id: ui_standby
+    type: std::string
+    restore_value: false
+    initial_value: '"SECURE"'
+  - id: ui_tone
+    type: int
+    restore_value: false
+    initial_value: "3"
+  - id: ui_arc
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ui_glyph
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ui_lock
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: pending_action
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: house_locked
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ui_press_lockout
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ui_click_armed
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ui_enc_last
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ui_enc_streak
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ui_rotary_hold
+    type: int
+    restore_value: false
+    initial_value: "0"
+
+font:
+  - file: "gfonts://Inter"
+    id: font_name
+    size: 13
+    bpp: 4
+    glyphsets:
+      - GF_Latin_Kernel
+  - file: "gfonts://Inter"
+    id: font_status
+    size: 26
+    bpp: 4
+    glyphsets:
+      - GF_Latin_Kernel
+  - file: "gfonts://Inter"
+    id: font_hint
+    size: 12
+    bpp: 4
+    glyphsets:
+      - GF_Latin_Kernel
+  - file: "gfonts://Inter"
+    id: font_offline
+    size: 18
+    bpp: 4
+    glyphsets:
+      - GF_Latin_Kernel
+
+image:
+  - platform: file
+    file: images/door-closed.png
+    id: img_door_closed
+    resize: 72x72
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: images/door-open.png
+    id: img_door_open
+    resize: 72x72
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: images/door-moving.png
+    id: img_door_moving
+    resize: 72x72
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: images/lock-closed.png
+    id: img_lock_closed
+    resize: 148x148
+    type: RGB565
+    transparency: alpha_channel
+  - platform: file
+    file: images/lock-open.png
+    id: img_lock_open
+    resize: 148x148
+    type: RGB565
+    transparency: alpha_channel
+
+binary_sensor:
+  - platform: gpio
+    id: knob_button
+    name: Knob Press
+    internal: true
+    pin:
+      number: GPIO41
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_click:
+      then:
+        - script.execute: garage_note_click
+
+sensor:
+  - platform: rotary_encoder
+    id: knob_encoder
+    name: Rotary Encoder
+    internal: true
+    pin_a:
+      number: GPIO45
+      mode:
+        input: true
+        pullup: true
+      ignore_strapping_warning: true
+    pin_b:
+      number: GPIO42
+      mode:
+        input: true
+        pullup: true
+    resolution: 1
+    on_clockwise:
+      then:
+        - lambda: |-
+            if (id(ui_enc_last) != 1) {
+              id(ui_enc_last) = 1;
+              id(ui_enc_streak) = 1;
+            } else {
+              id(ui_enc_streak) += 1;
+            }
+        - if:
+            condition:
+              lambda: "return id(ui_on_control) && id(ui_enc_streak) >= 2;"
+            then:
+              - lambda: id(ui_enc_streak) = 0;
+              - script.execute: garage_rotate_close
+    on_anticlockwise:
+      then:
+        - lambda: |-
+            if (id(ui_enc_last) != -1) {
+              id(ui_enc_last) = -1;
+              id(ui_enc_streak) = 1;
+            } else {
+              id(ui_enc_streak) += 1;
+            }
+        - if:
+            condition:
+              lambda: "return id(ui_on_control) && id(ui_enc_streak) >= 2;"
+            then:
+              - lambda: id(ui_enc_streak) = 0;
+              - script.execute: garage_rotate_open
+
+script:
+  - id: garage_mark_interaction
+    mode: restart
+    then:
+      - light.turn_on:
+          id: back_light
+          brightness: ${backlight_pct}
+      - script.execute: garage_idle_timeout
+
+  - id: garage_idle_timeout
+    mode: restart
+    then:
+      - delay: ${idle_dim_time}
+      - if:
+          condition:
+            lambda: "return id(ui_on_control);"
+          then:
+            - script.execute: garage_show_standby
+
+  - id: garage_clear_press_lockout
+    mode: restart
+    then:
+      - delay: 180ms
+      - lambda: id(ui_press_lockout) = false;
+
+  - id: garage_click_timeout
+    mode: restart
+    then:
+      - delay: 450ms
+      - lambda: id(ui_click_armed) = false;
+      - script.execute: garage_single_press
+
+  - id: garage_note_click
+    mode: queued
+    then:
+      - if:
+          condition:
+            lambda: "return !id(ui_press_lockout);"
+          then:
+            - if:
+                condition:
+                  lambda: "return id(ui_click_armed);"
+                then:
+                  - lambda: |-
+                      id(ui_click_armed) = false;
+                      id(ui_press_lockout) = true;
+                  - script.stop: garage_click_timeout
+                  - script.execute: garage_double_press
+                  - script.execute: garage_clear_press_lockout
+                else:
+                  - lambda: |-
+                      id(ui_click_armed) = true;
+                      id(ui_press_lockout) = true;
+                  - script.execute: garage_click_timeout
+                  - script.execute: garage_clear_press_lockout
+
+  - id: garage_show_standby
+    then:
+      - lambda: |-
+          id(ui_on_control) = false;
+          id(ui_click_armed) = false;
+          id(ui_press_lockout) = true;
+      - lvgl.page.show:
+          id: page_standby
+          animation: NONE
+      - light.turn_on:
+          id: back_light
+          brightness: ${backlight_pct}
+      - script.execute: garage_refresh_ui
+      - script.execute: garage_clear_press_lockout
+
+  - id: garage_show_control
+    then:
+      - lambda: |-
+          id(ui_on_control) = true;
+          id(ui_click_armed) = false;
+          id(ui_press_lockout) = true;
+      - lvgl.page.show:
+          id: page_control
+          animation: NONE
+      - script.execute: garage_refresh_ui
+      - script.execute: garage_mark_interaction
+      - script.execute: garage_clear_press_lockout
+
+  - id: garage_show_offline
+    then:
+      - lambda: id(ui_on_control) = false;
+      - lvgl.page.show:
+          id: page_offline
+          animation: NONE
+
+  - id: garage_single_press
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return id(ui_on_control);"
+          then:
+            - lambda: |-
+                const bool main = id(selected_door) == 0;
+                const std::string state = main ? id(main_door_state).state : id(workshop_door_state).state;
+                id(pending_action) = (state == "opening" || state == "closing") ? 3 : 0;
+            - if:
+                condition:
+                  lambda: "return id(pending_action) == 3;"
+                then:
+                  - script.execute: garage_cover_stop
+                  - script.execute: garage_mark_interaction
+                  - script.execute: garage_refresh_ui
+                else:
+                  - script.execute: garage_show_standby
+          else:
+            - lambda: id(selected_door) = 0;
+            - script.execute: garage_show_control
+
+  - id: garage_double_press
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return id(ui_on_control);"
+          then:
+            - lambda: "id(selected_door) = (id(selected_door) == 0) ? 1 : 0;"
+            - script.execute: garage_show_control
+          else:
+            - lambda: id(selected_door) = 1;
+            - script.execute: garage_show_control
+
+  - id: garage_cover_open
+    then:
+      - homeassistant.action:
+          action: cover.open_cover
+          data:
+            entity_id: !lambda |-
+              return id(selected_door) == 0 ? std::string("${main_door_entity}")
+                                            : std::string("${workshop_door_entity}");
+
+  - id: garage_cover_close
+    then:
+      - homeassistant.action:
+          action: cover.close_cover
+          data:
+            entity_id: !lambda |-
+              return id(selected_door) == 0 ? std::string("${main_door_entity}")
+                                            : std::string("${workshop_door_entity}");
+
+  - id: garage_cover_stop
+    then:
+      - homeassistant.action:
+          action: cover.stop_cover
+          data:
+            entity_id: !lambda |-
+              return id(selected_door) == 0 ? std::string("${main_door_entity}")
+                                            : std::string("${workshop_door_entity}");
+
+  - id: garage_clear_rotary_hold
+    mode: restart
+    then:
+      - delay: 400ms
+      - lambda: id(ui_rotary_hold) = 0;
+
+  - id: garage_rotate_open
+    mode: queued
+    then:
+      - script.execute: garage_mark_interaction
+      - lambda: |-
+          const bool main = id(selected_door) == 0;
+          const std::string state = main ? id(main_door_state).state : id(workshop_door_state).state;
+          float pos = main ? id(main_door_pos).state : id(workshop_door_pos).state;
+          if (isnan(pos)) {
+            pos = (state == "open") ? 100.0f : 0.0f;
+          }
+          id(pending_action) = 0;
+          if (id(ui_rotary_hold) == 2) {
+            // Ignore encoder bounce after a close.
+          } else if (state == "opening" || pos >= 97.0f) {
+            // Already opening or fully open.
+          } else {
+            id(pending_action) = 1;
+            id(ui_rotary_hold) = 1;
+          }
+      - if:
+          condition:
+            lambda: "return id(pending_action) == 1;"
+          then:
+            - script.execute: garage_cover_open
+            - script.execute: garage_clear_rotary_hold
+
+  - id: garage_rotate_close
+    mode: queued
+    then:
+      - script.execute: garage_mark_interaction
+      - lambda: |-
+          const bool main = id(selected_door) == 0;
+          const std::string state = main ? id(main_door_state).state : id(workshop_door_state).state;
+          float pos = main ? id(main_door_pos).state : id(workshop_door_pos).state;
+          if (isnan(pos)) {
+            pos = (state == "open") ? 100.0f : 0.0f;
+          }
+          id(pending_action) = 0;
+          if (id(ui_rotary_hold) == 1) {
+            // Ignore encoder bounce after an open.
+          } else if (state == "closing" || pos <= 3.0f) {
+            // Already closing or fully closed.
+          } else {
+            id(pending_action) = 2;
+            id(ui_rotary_hold) = 2;
+          }
+      - if:
+          condition:
+            lambda: "return id(pending_action) == 2;"
+          then:
+            - script.execute: garage_cover_close
+            - script.execute: garage_clear_rotary_hold
+
+  - id: garage_refresh_ui
+    mode: restart
+    then:
+      - lambda: |-
+          auto door_closed = [](const std::string &st, float pos) -> bool {
+            if (st == "opening" || st == "closing") return false;
+            if (st.empty() || st == "unknown" || st == "unavailable") return false;
+            if (isnan(pos)) return st == "closed";
+            return st == "closed" || pos <= 3.0f;
+          };
+
+          float main_pos = id(main_door_pos).state;
+          float shop_pos = id(workshop_door_pos).state;
+          if (isnan(main_pos)) {
+            main_pos = (id(main_door_state).state == "open") ? 100.0f : 0.0f;
+          }
+          if (isnan(shop_pos)) {
+            shop_pos = (id(workshop_door_state).state == "open") ? 100.0f : 0.0f;
+          }
+          const bool main_closed = door_closed(id(main_door_state).state, main_pos);
+          const bool shop_closed = door_closed(id(workshop_door_state).state, shop_pos);
+          id(house_locked) = main_closed && shop_closed;
+
+          if (!id(ha_is_connected)) {
+            id(ui_standby) = "WAITING";
+            id(ui_lock) = 1;
+            id(ui_tone) = 3;
+          } else if (id(house_locked)) {
+            id(ui_standby) = "SECURE";
+            id(ui_lock) = 0;
+            id(ui_tone) = 0;
+          } else {
+            id(ui_standby) = "OPEN";
+            id(ui_lock) = 1;
+            id(ui_tone) = 1;
+          }
+
+          const bool main = id(selected_door) == 0;
+          const std::string state = main ? id(main_door_state).state : id(workshop_door_state).state;
+          float pos = main ? main_pos : shop_pos;
+          pos = std::max(0.0f, std::min(100.0f, pos));
+          id(ui_arc) = (int) (pos + 0.5f);
+          id(ui_name) = main ? "MAIN" : "WORKSHOP";
+          id(ui_percent) = std::to_string((int) pos) + "%";
+
+          if (state.empty() || state == "unknown" || state == "unavailable") {
+            id(ui_status) = "UNAVAILABLE";
+            id(ui_glyph) = 0;
+            id(ui_hint) = "Waiting for Home Assistant";
+          } else if (state == "opening") {
+            id(ui_status) = "OPENING";
+            id(ui_glyph) = 2;
+            id(ui_hint) = "Press to STOP";
+            if (id(ui_on_control)) id(ui_tone) = 2;
+          } else if (state == "closing") {
+            id(ui_status) = "CLOSING";
+            id(ui_glyph) = 2;
+            id(ui_hint) = "Press to STOP";
+            if (id(ui_on_control)) id(ui_tone) = 2;
+          } else if (state == "closed" || pos <= 3.0f) {
+            id(ui_status) = "CLOSED";
+            id(ui_glyph) = 0;
+            id(ui_hint) = "Turn to open / close";
+          } else if (pos >= 97.0f) {
+            id(ui_status) = "OPEN";
+            id(ui_glyph) = 1;
+            id(ui_hint) = "Turn to open / close";
+          } else {
+            id(ui_status) = "PARTIAL";
+            id(ui_glyph) = 2;
+            id(ui_hint) = "Turn to open / close";
+          }
+      - lvgl.label.update:
+          id: lbl_standby_status
+          text: !lambda "return id(ui_standby);"
+      - lvgl.label.update:
+          id: lbl_name
+          text: !lambda "return id(ui_name);"
+      - lvgl.label.update:
+          id: lbl_status
+          text: !lambda "return id(ui_status);"
+      - lvgl.label.update:
+          id: lbl_percent
+          text: !lambda "return id(ui_percent);"
+      - lvgl.label.update:
+          id: lbl_hint
+          text: !lambda "return id(ui_hint);"
+      - lvgl.arc.update:
+          id: door_arc
+          value: !lambda "return id(ui_arc);"
+      - if:
+          condition:
+            lambda: "return id(ui_lock) == 0;"
+          then:
+            - lvgl.widget.show: glyph_lock
+            - lvgl.widget.hide: glyph_unlock
+            - lvgl.widget.update:
+                id: lbl_standby_status
+                text_color: 0x7DFFB2
+      - if:
+          condition:
+            lambda: "return id(ui_lock) == 1 && id(ui_tone) == 3;"
+          then:
+            - lvgl.widget.hide: glyph_lock
+            - lvgl.widget.show: glyph_unlock
+            - lvgl.widget.update:
+                id: lbl_standby_status
+                text_color: 0xC9A36A
+      - if:
+          condition:
+            lambda: "return id(ui_lock) == 1 && id(ui_tone) != 3;"
+          then:
+            - lvgl.widget.hide: glyph_lock
+            - lvgl.widget.show: glyph_unlock
+            - lvgl.widget.update:
+                id: lbl_standby_status
+                text_color: 0xFF4D4D
+      - if:
+          condition:
+            lambda: "return id(ui_glyph) == 0;"
+          then:
+            - lvgl.widget.show: glyph_closed
+            - lvgl.widget.hide: glyph_open
+            - lvgl.widget.hide: glyph_moving
+      - if:
+          condition:
+            lambda: "return id(ui_glyph) == 1;"
+          then:
+            - lvgl.widget.hide: glyph_closed
+            - lvgl.widget.show: glyph_open
+            - lvgl.widget.hide: glyph_moving
+      - if:
+          condition:
+            lambda: "return id(ui_glyph) == 2;"
+          then:
+            - lvgl.widget.hide: glyph_closed
+            - lvgl.widget.hide: glyph_open
+            - lvgl.widget.show: glyph_moving
+      - if:
+          condition:
+            lambda: "return id(ui_tone) == 0;"
+          then:
+            - lvgl.widget.update:
+                id: lbl_status
+                text_color: 0x7DFFB2
+            - lvgl.widget.update:
+                id: door_arc
+                indicator:
+                  arc_color: 0x7DFFB2
+            - light.turn_on:
+                id: ambient_leds
+                red: 20%
+                green: 100%
+                blue: 40%
+                brightness: 35%
+                effect: none
+      - if:
+          condition:
+            lambda: "return id(ui_tone) == 1;"
+          then:
+            - lvgl.widget.update:
+                id: lbl_status
+                text_color: 0xFF4D4D
+            - lvgl.widget.update:
+                id: door_arc
+                indicator:
+                  arc_color: 0xFF4D4D
+            - light.turn_on:
+                id: ambient_leds
+                red: 100%
+                green: 12%
+                blue: 12%
+                brightness: 40%
+                effect: none
+      - if:
+          condition:
+            lambda: "return id(ui_tone) == 2;"
+          then:
+            - lvgl.widget.update:
+                id: lbl_status
+                text_color: 0x7EC8FF
+            - lvgl.widget.update:
+                id: door_arc
+                indicator:
+                  arc_color: 0x7EC8FF
+            - light.turn_on:
+                id: ambient_leds
+                red: 100%
+                green: 20%
+                blue: 20%
+                brightness: 50%
+                effect: "Confirm Pulse"
+      - if:
+          condition:
+            lambda: "return id(ui_tone) == 3;"
+          then:
+            - lvgl.widget.update:
+                id: lbl_status
+                text_color: 0x8A7A68
+            - lvgl.widget.update:
+                id: door_arc
+                indicator:
+                  arc_color: 0x5C4A32
+            - light.turn_on:
+                id: ambient_leds
+                red: 40%
+                green: 30%
+                blue: 20%
+                brightness: 15%
+                effect: none
+
+interval:
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(ui_on_control)) return false;
+              const std::string state = id(selected_door) == 0 ? id(main_door_state).state
+                                                               : id(workshop_door_state).state;
+              return state == "opening" || state == "closing";
+          then:
+            - script.execute: garage_refresh_ui
+
+lvgl:
+  displays:
+    - round_display
+  touchscreens:
+    - round_touch
+  color_depth: 16
+  buffer_size: 100%
+  bg_color: 0x0B0907
+  default_font: font_hint
+  style_definitions:
+    - id: style_ghost_btn
+      bg_opa: TRANSP
+      border_opa: TRANSP
+      shadow_opa: TRANSP
+      pad_all: 0
+  theme:
+    label:
+      text_color: 0xFFD9A0
+      bg_opa: TRANSP
+    button:
+      bg_color: 0x1A140C
+      border_color: 0xC9A36A
+      border_width: 1
+      radius: 12
+      text_color: 0xFFD9A0
+      pressed:
+        bg_color: 0x2A1C10
+  pages:
+    - id: page_standby
+      bg_color: 0x0B0907
+      pad_all: 0
+      scrollable: false
+      widgets:
+        - label:
+            id: lbl_standby_status
+            text: "SECURE"
+            align: TOP_MID
+            y: 18
+            width: 180
+            text_align: CENTER
+            text_font: font_status
+            text_color: 0x7DFFB2
+        - image:
+            id: glyph_lock
+            src: img_lock_closed
+            align: CENTER
+            y: 8
+        - image:
+            id: glyph_unlock
+            src: img_lock_open
+            align: CENTER
+            y: 8
+            hidden: true
+        - label:
+            id: lbl_standby_hint
+            text: "1x Main   2x Shop"
+            align: BOTTOM_MID
+            y: -24
+            width: 200
+            text_align: CENTER
+            text_font: font_hint
+            text_color: 0x8A7A68
+        - button:
+            id: btn_standby
+            align: CENTER
+            width: 160
+            height: 160
+            styles: style_ghost_btn
+            on_click:
+              then:
+                - script.execute: garage_note_click
+    - id: page_control
+      bg_color: 0x0B0907
+      pad_all: 0
+      scrollable: false
+      widgets:
+        - arc:
+            id: door_arc
+            align: CENTER
+            width: 228
+            height: 228
+            min_value: 0
+            max_value: 100
+            value: 0
+            adjustable: false
+            start_angle: 135
+            end_angle: 45
+            bg_opa: TRANSP
+            arc_width: 8
+            arc_color: 0x24180C
+            indicator:
+              arc_width: 8
+              arc_color: 0x7DFFB2
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+        - label:
+            id: lbl_name
+            text: "MAIN"
+            align: TOP_MID
+            y: 22
+            width: 180
+            text_align: CENTER
+            text_font: font_name
+            text_color: 0xC9A36A
+        - image:
+            id: glyph_closed
+            src: img_door_closed
+            align: CENTER
+            y: -22
+        - image:
+            id: glyph_open
+            src: img_door_open
+            align: CENTER
+            y: -22
+            hidden: true
+        - image:
+            id: glyph_moving
+            src: img_door_moving
+            align: CENTER
+            y: -22
+            hidden: true
+        - label:
+            id: lbl_status
+            text: "SYNCING"
+            align: CENTER
+            y: 28
+            width: 200
+            text_align: CENTER
+            text_font: font_status
+            text_color: 0x8A7A68
+        - label:
+            id: lbl_percent
+            text: "0%"
+            align: CENTER
+            y: 54
+            width: 120
+            text_align: CENTER
+            text_font: font_name
+            text_color: 0xC9A36A
+        - label:
+            id: lbl_hint
+            text: "Turn to open / close"
+            align: BOTTOM_MID
+            y: -28
+            width: 190
+            text_align: CENTER
+            text_font: font_hint
+            text_color: 0x8A7A68
+        - button:
+            id: btn_action
+            align: CENTER
+            width: 140
+            height: 140
+            styles: style_ghost_btn
+            on_click:
+              then:
+                - script.execute: garage_note_click
+    - id: page_offline
+      bg_color: 0x0B0907
+      pad_all: 0
+      scrollable: false
+      widgets:
+        - label:
+            text: "OFFLINE"
+            align: CENTER
+            y: -18
+            text_font: font_offline
+            text_color: 0xFFB040
+            text_align: CENTER
+        - label:
+            text: "Waiting for Wi-Fi"
+            align: CENTER
+            y: 12
+            width: 180
+            text_align: CENTER
+            text_font: font_hint
+            text_color: 0x8A7A68
+  top_layer:
+    widgets:
+      - label:
+          id: lbl_ha_status
+          text: "\uF1EB"
+          hidden: true
+          align: TOP_RIGHT
+          x: -18
+          y: 18
+          text_font: montserrat_14
+          text_color: 0x7DFFB2
+      - obj:
+          id: boot_screen
+          x: 0
+          y: 0
+          width: 100%
+          height: 100%
+          bg_color: 0x0B0907
+          bg_opa: COVER
+          radius: 0
+          pad_all: 0
+          border_width: 0
+          widgets:
+            - spinner:
+                align: CENTER
+                y: -16
+                height: 42
+                width: 42
+                spin_time: 1s
+                arc_length: 80deg
+                arc_width: 6
+                arc_color: 0x24180C
+                indicator:
+                  arc_color: 0xFFB040
+                  arc_width: 6
+            - label:
+                text: "GARAGE"
+                align: CENTER
+                y: 28
+                text_font: font_name
+                text_color: 0xC9A36A
+          on_press:
+            - lvgl.widget.hide: boot_screen

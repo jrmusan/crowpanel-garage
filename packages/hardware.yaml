@@ -1,0 +1,100 @@
+# CrowPanel 1.28" ESP32-S3 rotary HMI — pin-accurate drivers.
+# Elecrow wiki + working HA community / flavio-fernandes configs.
+#
+# Display GC9A01 SPI: SCLK=10 MOSI=11 DC=3 CS=9 RST=14
+# Backlight: GPIO46    Screen enable: GPIO1    Expansion power: GPIO2
+# Touch CST816D I2C: SDA=6 SCL=7 INT=5 RST=13
+# Encoder: A=45 B=42 SW=41    WS2812: GPIO48 x5    Power LED: GPIO40 (active low)
+
+spi:
+  id: spi_bus
+  clk_pin: GPIO10
+  mosi_pin: GPIO11
+
+i2c:
+  - id: i2c_touch
+    sda: GPIO6
+    scl: GPIO7
+    scan: false
+    frequency: 400kHz
+
+output:
+  - platform: ledc
+    id: screen_backlight_pwm
+    frequency: 5000Hz
+    pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+  - platform: gpio
+    id: power_light
+    pin: GPIO40
+  - platform: gpio
+    id: out1_enable
+    pin: GPIO1
+  - platform: gpio
+    id: out2_enable
+    pin: GPIO2
+
+light:
+  - platform: monochromatic
+    name: Display Backlight
+    id: back_light
+    output: screen_backlight_pwm
+    restore_mode: ALWAYS_ON
+    default_transition_length: 300ms
+  - platform: esp32_rmt_led_strip
+    name: Ambient LEDs
+    id: ambient_leds
+    pin: GPIO48
+    num_leds: 5
+    chipset: WS2812
+    rgb_order: GRB
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    use_psram: false
+    effects:
+      - pulse:
+          name: Confirm Pulse
+          transition_length: 400ms
+          update_interval: 400ms
+      - addressable_rainbow:
+          name: Bringup Rainbow
+          speed: 8
+          width: 5
+
+touchscreen:
+  - platform: cst816
+    id: round_touch
+    i2c_id: i2c_touch
+    address: 0x15
+    interrupt_pin: GPIO5
+    reset_pin: GPIO13
+    skip_probe: true
+    transform:
+      mirror_x: false
+      mirror_y: true
+      swap_xy: true
+    on_touch:
+      then:
+        - logger.log:
+            level: DEBUG
+            format: "Touch x=%d y=%d raw_x=%d raw_y=%d"
+            args: [touch.x, touch.y, touch.x_raw, touch.y_raw]
+
+display:
+  - platform: mipi_spi
+    id: round_display
+    model: GC9A01A
+    cs_pin: GPIO9
+    dc_pin:
+      number: GPIO3
+      ignore_strapping_warning: true
+    reset_pin: GPIO14
+    dimensions:
+      width: 240
+      height: 240
+    invert_colors: true
+    data_rate: 20MHz
+    show_test_card: ${show_test_card}
+    update_interval: ${display_update_interval}
+    auto_clear_enabled: ${display_auto_clear}
